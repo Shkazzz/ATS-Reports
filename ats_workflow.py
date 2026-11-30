@@ -251,30 +251,65 @@ def build_daily(paths, manual_date, output, settings, stop, notify, partial=Fals
 
 
 def download(first, last, daily, monthly, assemble, links_only, catalogs, settings, source, output, stop, notify,
-             source_kind=None, *, on_existing=None):
+             source_kind=None, *, on_existing=None, choose_duplicate=None):
     result = {}
     daily_paths = []
     if links_only and not daily:
         return collect_month_links(first, monthly, output, catalogs, stop, notify)
     if daily:
+        def reuse_daily(day):
+            candidates = [path for path in saved_source_files(DAILY, day, day, source, stop)
+                          if not path.is_symlink()]
+            if not candidates:
+                return None
+            choice = on_existing(candidates[0])
+            if choice is None:
+                raise ats_core.Stopped()
+            if choice != "skip":
+                return None
+            try:
+                path, = resolve_daily_duplicates(candidates, stop, notify, choose_duplicate)
+                parse_day(path, stop)
+            except WORKBOOK_ERRORS as error:
+                raise ValueError(str(error)) from error
+            return path
+
         notify("source", f"{DAILY}|Ищу дневные отчёты АТС")
         csv_dir = output / "Ссылки"
         csv_dir.mkdir(parents=True, exist_ok=True)
         result = ats_core.run(first, last, source, links_only, stop, notify, csv_folder=csv_dir, structured=True,
-                              on_existing=on_existing)
+                              on_existing=on_existing, reuse_local=reuse_daily if on_existing else None)
         daily_paths = result["paths"]
         notify("source", f"{DAILY}|Ссылок: {result['links']} из {result['total']}")
         if not links_only:
             notify("source", f"{DAILY}|Файлов: {len(daily_paths)} из {result['total']}")
-        if links_only or stop.is_set():
+        if result.get("limited"):
+            if not links_only:
+                result["ready_count"] = len(daily_paths)
+            result["folder"] = source / ats_core.month_folder(first) if daily_paths else csv_dir
+        if links_only or stop.is_set() or result.get("limited"):
             return result
 
-    files, errors = {}, []
-    for kind in monthly:
+    files, errors, statuses = {}, [], []
+    for index, kind in enumerate(monthly, 1):
         notify("source", f"{kind}|Получаю месячный отчёт")
-        result_files, result_errors = ats_month.download_month(
-            first.replace(day=1), [kind], source, stop, notify, catalogs=catalogs, on_existing=on_existing,
-        )
+        try:
+            result_files, result_errors = ats_month.download_month(
+                first.replace(day=1), [kind], source, stop, notify, catalogs=catalogs,
+                on_existing=on_existing, statuses=statuses,
+            )
+        except ats_core.ServiceLimited as error:
+            for remaining in monthly[index:]:
+                statuses.append([first.strftime("%Y-%m"), SOURCE_NAMES[remaining], "", "",
+                                 ats_month.ROOT + remaining, "Не обработан · ограничение АТС"])
+            csv_path = write_month_status(output, f"ATS_Загрузка_{first:%Y-%m}", statuses)
+            if result.get("csv"):
+                notify("log", f"CSV дневных отчётов: {result['csv']}")
+            ready = sum(row[5] in ("Скачан", "Перезаписан", "Уже сохранён",
+                                     "Пропущен, использован файл из папки") for row in statuses)
+            return {"csv": csv_path, "limited": str(error), "errors": 1, "partial": True,
+                    "ready_count": ready + len(daily_paths), "folder": source / ats_core.month_folder(first)
+                    if ready or daily_paths else csv_path.parent}
         files.update(result_files)
         errors.extend(result_errors)
         count_for_source = len(result_files.get(kind, ()))
@@ -335,13 +370,30 @@ def collect_month_links(first, kinds, output, catalogs, stop, notify, opener=Non
     failure = None
     try:
         files = ats_month.find_month_links(first, kind, opener, stop, notify, catalogs)
-    except (OSError, ValueError, ats_core.NetworkError) as error:
+    except (OSError, ValueError, ats_core.NetworkError, ats_core.ServiceLimited) as error:
         failure = str(error)
         notify("error", ats_core.LogProblem(f"{SOURCE_NAMES[kind]}: {failure}", ats_month.ROOT + kind))
     ats_core.ensure_running(stop)
+    rows = []
+    if failure:
+        rows.append([first.strftime("%Y-%m"), SOURCE_NAMES[kind], "", "", ats_month.ROOT + kind, failure])
+    rows.extend([first.strftime("%Y-%m"), SOURCE_NAMES[kind], url, name, ats_month.ROOT + kind, "Ссылка найдена"]
+                for name, url in sorted(files.items()))
+    name = f"ATS_links_{SOURCE_SLUGS[kind]}_{first:%Y-%m}"
+    target = write_month_status(output, name, rows)
+    notify("source", f"{kind}|Ссылок: {len(files)}" if not failure else f"{kind}|Список недоступен")
+    warning = getattr(files, "warning", None)
+    message = f"Ссылок: {len(files)}. CSV: {target.name}"
+    if failure:
+        message += f" {failure}"
+    if warning:
+        message += " Полнота каталога не подтверждена."
+    return {"csv": target, "message": message, "partial": bool(failure or warning)}
+
+
+def write_month_status(output, name, rows):
     folder = output / "Ссылки"
     folder.mkdir(parents=True, exist_ok=True)
-    name = f"ATS_links_{SOURCE_SLUGS[kind]}_{first:%Y-%m}"
     for attempt in range(1, 10000):
         suffix = "" if attempt == 1 else f"_{attempt}"
         target = folder / f"{name}{suffix}.csv"
@@ -352,21 +404,9 @@ def collect_month_links(first, kinds, output, catalogs, stop, notify, opener=Non
         with stream:
             writer = csv.writer(stream, delimiter=";")
             writer.writerow(["Месяц отчёта", "Источник", "Прямая ссылка", "Имя файла", "Страница АТС", "Статус"])
-            if failure:
-                writer.writerow([first.strftime("%Y-%m"), SOURCE_NAMES[kind], "", "",
-                                 ats_month.ROOT + kind, failure])
-            for filename, url in sorted(files.items()):
-                writer.writerow([first.strftime("%Y-%m"), SOURCE_NAMES[kind], url, filename,
-                                 ats_month.ROOT + kind, "Ссылка найдена"])
-        break
-    else:
-        raise OSError("Не удалось подобрать свободное имя для CSV.")
-    notify("source", f"{kind}|Ссылок: {len(files)}" if not failure else f"{kind}|Список недоступен")
-    warning = getattr(files, "warning", None)
-    message = f"Ссылок: {len(files)}. CSV: {target.name}"
-    if warning:
-        message += " Полнота каталога не подтверждена."
-    return {"csv": target, "message": message, "partial": bool(failure or warning)}
+            writer.writerows(rows)
+        return target
+    raise OSError("Не удалось подобрать свободное имя для CSV.")
 
 
 def preview_links(kind, first, last, stop):
@@ -429,10 +469,8 @@ def reconcile(first, last, kinds, source, output, stop, notify):
                         raise ValueError("Неверный формат Excel.")
                 if kind == DAILY:
                     parse_day(path, stop)
-                elif kind == ats_month.PEAK:
-                    ats_month.read_report(path, kind, first.replace(day=1), stop)
                 else:
-                    ats_month.validate_excel(path)
+                    ats_month.read_report(path, kind, first.replace(day=1), stop)
             except FileNotFoundError:
                 status = "Нет на диске"
             except WORKBOOK_ERRORS as error:

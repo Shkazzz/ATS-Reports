@@ -16,7 +16,7 @@ import ats_month
 import ats_theme
 import ats_workflow as workflow
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 
 class App:
@@ -448,27 +448,79 @@ class App:
         ttk.Label(content, text="Отчеты АТС", style="Section.TLabel").pack(anchor="w")
         ttk.Label(content, text='Разработал ООО "ПРОФИТ"', style="Panel.TLabel").pack(anchor="w", pady=(6, 0))
         ttk.Label(content, text=f"Версия {APP_VERSION}", style="PanelMuted.TLabel").pack(anchor="w")
-        for paragraph in (
-            "Программа скачивает публичные отчёты АО «АТС» за выбранный месяц. Доступны узловые цены "
-            "первой ценовой зоны, составляющие предельных уровней нерегулируемых цен и часы пиковой нагрузки.",
-            "Программа ищет дату в календаре узловых цен, а для двух других источников читает месячные каталоги. "
-            "Она находит ссылки на исходные Excel-файлы, проверяет скачанные файлы и собирает данные из них в одну книгу. "
-            "Для каждого источника можно отдельно скачать отчёты, выгрузить ссылки в CSV или собрать XLSX.",
-            "Автоматическая загрузка зависит от структуры страниц, ссылок и форматов отчётов АТС. "
-            "Если сайт изменится, загрузка или сборка новых отчётов могут перестать работать. Подробности ошибок "
-            "доступны в журнале.",
-        ):
-            ttk.Label(content, text=paragraph, style="Panel.TLabel", wraplength=500, justify="left").pack(
-                anchor="w", pady=(11, 0)
+        guide = ttk.Notebook(content)
+        guide.pack(fill="both", expand=True, pady=(14, 0))
+
+        def guide_page(title, intro, actions):
+            page = ttk.Frame(guide, padding=14, style="Dialog.TFrame")
+            guide.add(page, text=title)
+            ttk.Label(page, text=intro, style="Panel.TLabel", wraplength=575, justify="left").pack(
+                anchor="w", pady=(0, 10),
             )
-        ttk.Separator(content).pack(fill="x", pady=(14, 8))
-        ttk.Label(content, text="Страницы АТС", style="PanelMuted.TLabel").pack(anchor="w", pady=(0, 5))
+            if actions:
+                table = ttk.Frame(page, style="Dialog.TFrame")
+                table.pack(fill="x")
+                table.columnconfigure(1, weight=1)
+                for row, (button, description) in enumerate(actions):
+                    ttk.Label(table, text=button, style="Panel.TLabel", wraplength=190, justify="left").grid(
+                        row=row, column=0, sticky="nw", padx=(0, 12), pady=4,
+                    )
+                    ttk.Label(table, text=description, style="PanelMuted.TLabel", wraplength=385,
+                              justify="left").grid(row=row, column=1, sticky="nw", pady=4)
+            return page
+
+        guide_page(
+            "Общая загрузка",
+            "Выберите отчётный месяц и год. Для полного цикла нажмите «Скачать и собрать XLSX». "
+            "Программа скачает узловые цены первой ценовой зоны, составляющие цен и часы АТС "
+            "и соберёт их в одну книгу Excel.",
+            (
+                ("Собрать сохранённое", "Собирает книгу из отчётов в папке исходников за выбранный месяц."),
+                ("Собрать из папки…", "Показывает структуру папок и предлагает выбрать каталог с исходниками."),
+                ("Обновить ссылки", "Повторно проверяет наличие отчётов АТС за выбранный месяц."),
+                ("Сверить с АТС", "Сопоставляет ссылки АТС с файлами на диске и сохраняет результат проверки в CSV."),
+            ),
+        )
+        guide_page(
+            "По источникам",
+            "Выберите один источник и месяц. Для узловых цен можно задать диапазон дат. "
+            "Кнопки сборки на этой вкладке создают XLSX только по выбранному источнику.",
+            (
+                ("Скачать", "Сохраняет исходные Excel-файлы по папкам месяца и источника."),
+                ("Скачать и собрать XLSX", "Скачивает исходники и сразу собирает книгу."),
+                ("Собрать сохранённое / Собрать из папки…", "Использует файлы из настроенной или выбранной папки."),
+                ("Собрать ссылки CSV", "Выгружает ссылки выбранного источника без скачивания отчётов."),
+                ("Сверить с АТС", "Проверяет наличие и пригодность файлов выбранного источника."),
+                ("Загрузить по сохранённой странице…", "Берёт ссылки из сохранённой HTML-страницы месячного каталога АТС."),
+            ),
+        )
+        guide_page(
+            "Настройки и результат",
+            "В «Настройках» укажите папки исходников и сборок, выберите тему и нажмите «Сохранить настройки». "
+            "Там же можно включить паузы между запросами, уведомления и перенос использованных исходников "
+            "в Корзину после полной проверенной сборки.",
+            (
+                ("Пропустить / Перезаписать", "При повторном запуске «Пропустить» использует сохранённые файлы. "
+                 "Выберите «Перезаписать», чтобы скачать их заново."),
+                ("Остановить", "Прерывает текущую операцию. Уже скачанные файлы можно использовать при следующем запуске."),
+                ("Посмотреть результат", "Открывает сохранённую книгу Excel или CSV."),
+                ("Папка результата", "Открывает каталог с файлами текущей операции."),
+                ("Ход работы / Открыть журнал", "Показывает сообщения в окне или открывает подробный файл журнала."),
+            ),
+        )
+        sources = guide_page(
+            "Страницы АТС",
+            "Для узловых цен программа читает дневные страницы календаря. Ссылки на составляющие цен и часы "
+            "пиковой нагрузки она берёт из месячных каталогов. Изменения страниц или форматов АТС могут "
+            "помешать загрузке и сборке. Причину ошибки можно посмотреть в журнале.",
+            (),
+        )
         for title, url in (
             ("Узловые цены · первая ценовая зона", ats_core.page_url()),
             (ats_month.CATALOG_NAMES[ats_month.PRICES], ats_month.ROOT + ats_month.PRICES),
             ("Часы пиковой нагрузки", ats_month.ROOT + ats_month.PEAK),
         ):
-            ttk.Button(content, text=title, cursor="hand2", command=lambda target=url: self.open_log_target(target)).pack(
+            ttk.Button(sources, text=title, cursor="hand2", command=lambda target=url: self.open_log_target(target)).pack(
                 fill="x", pady=(0, 4)
             )
         close = ttk.Button(content, text="Закрыть", command=dialog.destroy, style="Primary.TButton")
@@ -760,6 +812,7 @@ class App:
                 first, last, daily, monthly, assemble, links_only, catalogs,
                 settings, source, output, stop, notify, source_kind=source_kind,
                 on_existing=None if links_only else on_existing,
+                choose_duplicate=self.duplicate_choice(stop),
             )
 
         self.run_job(first, last, action, active=active, verify_source=not links_only)
@@ -953,7 +1006,7 @@ class App:
                     result["journal"] = Path(journal.name)
                     result["elapsed"] = perf_counter() - started
                     final = result.get("path") or result.get("csv")
-                    outcome = ("Остановлено" if result.get("stopped") else "Готово с замечаниями"
+                    outcome = ("Остановлено" if result.get("stopped") or result.get("limited") else "Готово с замечаниями"
                                if result.get("partial") or result.get("errors") or result.get("cleanup_errors") else "Готово")
                     notify("log", f"{outcome} · время {perf_counter() - started:.1f} с · "
                            f"результат: {final or result.get('folder') or 'см. журнал'}.")
@@ -1113,7 +1166,8 @@ class App:
                 self.stop = None
                 self.clear_running_button()
                 self.progress.stop()
-                self.progress.configure(mode="determinate", maximum=100, value=100 if kind == "done" and not value.get("stopped") else 0)
+                completed = kind == "done" and not (value.get("stopped") or value.get("limited"))
+                self.progress.configure(mode="determinate", maximum=100, value=100 if completed else 0)
                 self.progress_detail.set("")
                 self.download_counter.grid_remove()
                 if kind == "done" and "path" in value:
@@ -1136,6 +1190,14 @@ class App:
                     if value.get("cleanup_stopped"):
                         summary += " Перемещение в Корзину остановлено."
                     self.status.set(summary)
+                elif kind == "done" and value.get("limited"):
+                    self.result_path = value["csv"]
+                    summary = value["limited"]
+                    if "ready_count" in value:
+                        summary += f"\nФайлов готово: {value['ready_count']}."
+                    if value.get("ready_count"):
+                        summary += " При повторном запуске выберите «Пропустить»."
+                    self.status.set(f"{summary}\nCSV: {self.result_path.name}")
                 elif kind == "done" and "message" in value:
                     self.result_path = value.get("csv")
                     self.status.set(value["message"])

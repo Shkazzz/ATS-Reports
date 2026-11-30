@@ -4,7 +4,7 @@ import math
 import re
 from collections import deque
 from contextlib import closing
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from hashlib import sha256
 from html import unescape
 from pathlib import Path
@@ -14,7 +14,7 @@ from urllib.request import build_opener
 import xlsxwriter
 from openpyxl.utils.cell import get_column_letter
 
-from ats_core import (AtsRedirects, DownloadProgress, LogProblem, MONTHS, NetworkError, ReportLinks,
+from ats_core import (AtsRedirects, DownloadProgress, LogProblem, MONTHS, NetworkError, ReportLinks, ServiceLimited,
                       ats_url, ensure_running, open_ats, save_report)
 from ats_merge import WORKBOOK_ERRORS, books
 
@@ -206,8 +206,8 @@ def read_report(path, kind, chosen, stop):
 
 def validate_excel(path):
     with closing(books(path)) as sheets:
-        if next(sheets, None) is None:
-            raise ValueError("Файл Excel не содержит листов.")
+        if not any(value not in (None, "") for _, rows in sheets for row in rows for value in row):
+            raise ValueError("Файл Excel не содержит данных.")
 
 
 def update_value(target, key, value):
@@ -416,16 +416,26 @@ def find_month_links(chosen, kind, opener, stop, notify, catalogs=(), use_browse
         raise ValueError(f"{direct_error or ''} {error} Можно использовать сохранённые HTML-страницы.") from error
 
 
-def download_month(chosen, kinds, root, stop, notify, opener=None, catalogs=(), use_browser=True, *, on_existing=None):
+def download_month(chosen, kinds, root, stop, notify, opener=None, catalogs=(), use_browser=True, *,
+                   on_existing=None, statuses=None):
     selected, errors = {}, []
+    if statuses is None:
+        statuses = []
     opener = opener or build_opener(AtsRedirects())
     for kind in kinds:
+        page = ROOT + kind
+        prefix = [chosen.strftime("%Y-%m"), SOURCES[kind]]
         try:
             files = find_month_links(chosen, kind, opener, stop, notify, catalogs, use_browser)
+        except ServiceLimited as error:
+            statuses.append([*prefix, "", "", page, str(error)])
+            notify("error", LogProblem(str(error), page))
+            raise
         except (OSError, ValueError, NetworkError) as error:
             message = f"{SOURCES[kind]}: {error}"
             errors.append(message)
-            notify("error", LogProblem(message, ROOT + kind))
+            statuses.append([*prefix, "", "", page, message])
+            notify("error", LogProblem(message, page))
             continue
         selected[kind] = []
         incomplete = bool(getattr(files, "warning", None))
@@ -437,19 +447,34 @@ def download_month(chosen, kinds, root, stop, notify, opener=None, catalogs=(), 
         target = root / f"{MONTHS[chosen.month - 1]} {chosen.year}" / SOURCES[kind]
         phase = f"Загрузка · {SOURCES[kind]}"
         progress = DownloadProgress(notify, phase, len(files))
-        for index, (name, url) in enumerate(sorted(files.items()), 1):
+        rows = [[*prefix, url, name, page, "Не обработан"] for name, url in sorted(files.items())]
+        statuses.extend(rows)
+        for index, row in enumerate(rows, 1):
+            url, name = row[2:4]
             ensure_running(stop)
             notify("progress", f"{SOURCES[kind]} · {index} из {len(files)} · {name}")
             notify("detail", f"Запрос файла: {url} · каталог назначения: {target}")
             try:
-                validate = validate_excel if kind == PRICES else lambda path: read_report(path, kind, chosen, stop)
-                state = save_report(opener, target, (name, url, url, None), ROOT + kind, stop,
+                # The catalogue also publishes auxiliary workbooks outside the standard report formats.
+                if kind == PRICES and not month_matches(name, kind, chosen):
+                    validate = validate_excel
+                else:
+                    validate = lambda path: read_report(path, kind, chosen, stop)
+                state = save_report(opener, target, (name, url, url, None), page, stop,
                                     lambda msg: notify("progress", f"{index} из {len(files)} · {name} · {msg}"),
                                     validate=validate, on_existing=on_existing, on_downloaded=progress.saved)
                 selected[kind].append(target / name)
+                row[5] = state
                 notify("log", f"{name} · {state} · {(target / name).stat().st_size} байт")
+            except ServiceLimited as error:
+                row[5] = f"Не скачан · {error}"
+                for rest in rows[index:]:
+                    rest[5] = "Не скачан · ограничение АТС"
+                notify("error", LogProblem(f"{name} · {error}", url))
+                raise
             except (NetworkError, *WORKBOOK_ERRORS) as error:
                 errors.append(LogProblem(f"{name}: {type(error).__name__} · {error}", url))
+                row[5] = str(errors[-1])
                 notify("error", errors[-1])
             progress.update(index)
     return selected, errors
@@ -559,20 +584,13 @@ def assemble(chosen, paths, daily, output, stop, notify, verify=None, target_nam
     missing_points = sum(expected_hours - sum(value is not None for value in prices.values())
                          + sum(value is None for value in measures)
                          for _, prices, measures in groups.get(PRICES, []))
-    dates = [chosen + timedelta(days=offset) for offset in range(days)]
-    weekdays = {day for day in dates if day.weekday() < 5}
-    peak_records = groups.get(PEAK, [])
-    published_by_indicator = {}
-    for meta, values, _ in peak_records:
-        published_by_indicator.setdefault(norm(meta["hour_title"]), set()).update(values)
-    for meta, values, _ in peak_records:
-        expected = weekdays | published_by_indicator[norm(meta["hour_title"])]
-        missing_dates = sorted(day for day in expected if values.get(day) is None)
+    for meta, values, _ in groups.get(PEAK, []):
+        missing_dates = sorted(day for day, value in values.items() if value is None)
         if missing_dates:
             missing_points += len(missing_dates)
             detail = ", ".join(day.strftime("%d.%m") for day in missing_dates)
-            notify("log", f"Часы АТС · {meta['party']} · {meta['codes']} · нет значений за {detail}. "
-                          "Проверьте календарь отчёта, включая праздничные дни.")
+            notify("log", f"Часы АТС · {meta['party']} · {meta['codes']} · в строках отчёта "
+                          f"за {detail} отсутствует номер часа.")
     def verify_output(path, days):
         if verify_sources:
             verify_sources(path, days, tuple(groups))

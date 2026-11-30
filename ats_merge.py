@@ -93,7 +93,7 @@ def books(path):
 
 
 def parse_day(path, stop):
-    metadata, by_hour, voltage = {}, {}, {}
+    metadata, incomplete, by_hour, voltage = {}, set(), {}, {}
     headers = tuple(map(key, HEADERS))
     for sheet, rows in books(path):
         previous = []
@@ -111,31 +111,49 @@ def parse_day(path, stop):
                 if hour is None:
                     raise ValueError(f"Не определён час на листе «{sheet}».")
                 columns = [normalized.index(header) for header in headers]
+                node_column, *field_columns = columns
+                voltage_column = field_columns[2]
                 price = prices[0]
                 values = by_hour.setdefault(hour, {})
+                hour_voltage = voltage.setdefault(hour, {}) if hour in (1, 2) else None
                 for row_number, cells in enumerate(rows, line + 1):
                     if row_number % 512 == 0:
                         ensure_running(stop)
-                    cells = tuple(cells)
-                    raw_id = cells[columns[0]] if columns[0] < len(cells) else None
+                    size = len(cells)
+                    raw_id = cells[node_column] if node_column < size else None
                     if isinstance(raw_id, float) and raw_id.is_integer():
                         raw_id = int(raw_id)
                     node = str(raw_id).strip()
-                    if not re.fullmatch(r"[0-9]+", node):
+                    if not (node.isascii() and node.isdigit()):
                         continue
-                    fields = [cells[i] if i < len(cells) and cells[i] is not None else "" for i in columns[1:]]
-                    current = metadata.setdefault(node, fields[:])
-                    for index, value in enumerate(fields):
-                        if current[index] == "":
-                            current[index] = value
-                    if hour in (1, 2) and fields[2] != "":
-                        voltage.setdefault(hour, {}).setdefault(node, fields[2])
-                    raw = cells[price] if price < len(cells) else None
-                    if raw is None or str(raw).strip() in EMPTY_PRICES:
+                    if node not in metadata:
+                        fields = [cells[i] if i < size and cells[i] is not None else "" for i in field_columns]
+                        metadata[node] = fields
+                        if "" in fields:
+                            incomplete.add(node)
+                    elif node in incomplete:
+                        fields = metadata[node]
+                        for index, column in enumerate(field_columns):
+                            if fields[index] == "" and column < size and cells[column] is not None:
+                                fields[index] = cells[column]
+                        if "" not in fields:
+                            incomplete.discard(node)
+                    if hour_voltage is not None and voltage_column < size:
+                        current_voltage = cells[voltage_column]
+                        if current_voltage is not None and current_voltage != "":
+                            hour_voltage.setdefault(node, current_voltage)
+                    raw = cells[price] if price < size else None
+                    if raw is None:
                         continue
                     try:
-                        value = float(re.sub(r"\s+", "", str(raw)).replace(",", "."))
-                    except ValueError:
+                        if type(raw) in (float, int):
+                            value = float(raw)
+                        else:
+                            value_text = str(raw).strip()
+                            if value_text in EMPTY_PRICES:
+                                continue
+                            value = float("".join(value_text.split()).replace(",", "."))
+                    except (ValueError, OverflowError):
                         value = math.nan
                     if not math.isfinite(value):
                         raise ValueError(f"Некорректная цена. Лист «{sheet}», строка {row_number}, узел {node}.")

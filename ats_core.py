@@ -361,14 +361,14 @@ def write_csv(folder, start, end, rows):
 
 
 def run(start, end, folder, links_only, stop=None, notify=None, opener=None, csv_folder=None, structured=False,
-        *, preview=False, on_existing=None):
+        *, preview=False, on_existing=None, reuse_local=None):
     if start > end:
         raise ValueError("Дата начала должна быть не позже даты окончания.")
     stop = stop or Event()
     links_only = links_only or preview
     notify = notify or (lambda stage, value: None)
     opener = opener or build_opener(AtsRedirects())
-    rows, used_fids, paths, pending = [], {}, [], []
+    rows, used_fids, paths, pending, unavailable = [], {}, [], [], []
     total = (end - start).days + 1
     if links_only and not preview:
         notify("progress_units", ("Поиск дневных ссылок", 0, total))
@@ -376,13 +376,17 @@ def run(start, end, folder, links_only, stop=None, notify=None, opener=None, csv
         notify("progress_units", ("Поиск дневных ссылок", 0, 0))
     errors = saved = existing = replaced = links = completed = network_errors = 0
     interrupted = False
+    limited = None
     for index in range(total):
         day = start + timedelta(days=index)
         label = day.strftime("%d.%m.%Y")
         source = page_url(day)
         url = name = ""
-        if stop.is_set() or network_errors >= 3 or interrupted:
-            rows.append([label, "", "", source, "Не обработан"])
+        if stop.is_set() or network_errors >= 3 or interrupted or limited:
+            status = "Не обработан · ограничение АТС" if limited else "Не обработан"
+            rows.append([label, "", "", source, status])
+            if reuse_local is not None and not links_only and network_errors >= 3:
+                unavailable.append((index, day, False))
             continue
         stage = "Страница АТС"
         notify("progress", f"{label} · открываю страницу АТС · {index + 1}/{total}")
@@ -416,13 +420,21 @@ def run(start, end, folder, links_only, stop=None, notify=None, opener=None, csv
             status = "Остановлено пользователем"
             interrupted = True
             notify("log", f"{label} · {status}")
-        except ServiceLimited:
-            raise
+        except ServiceLimited as error:
+            if preview:
+                raise
+            limited = str(error)
+            status = limited
+            errors += 1
+            notify("error", LogProblem(f"{label} · {limited}", source))
         except Exception as error:
             status = f"{stage}: {error}"
             errors += 1
             network_errors = network_errors + 1 if isinstance(error, NetworkError) else 0
-            notify("error", LogProblem(f"{label} · {status}", url or source))
+            if reuse_local is not None and not links_only:
+                unavailable.append((index, day, True))
+            else:
+                notify("error", LogProblem(f"{label} · {status}", url or source))
         else:
             notify("log", f"{label} · {status}")
         completed += not interrupted
@@ -431,6 +443,29 @@ def run(start, end, folder, links_only, stop=None, notify=None, opener=None, csv
             notify("progress_units", ("Поиск дневных ссылок", completed, total))
 
     network_stopped = network_errors >= 3 and completed < total
+    for index, day, failed in unavailable:
+        label, _, _, source, status = rows[index]
+        local = None
+        if not limited and not stop.is_set():
+            try:
+                local = reuse_local(day)
+            except Stopped:
+                stop.set()
+            except (OSError, ValueError) as local_error:
+                rows[index][4] = status = f"{status} · локальный файл: {local_error}"
+                errors += not failed
+                notify("error", LogProblem(f"{label} · {status}", source))
+                continue
+        if local is not None:
+            paths.append(local)
+            existing += 1
+            errors -= failed
+            rows[index][2] = local.name
+            rows[index][4] = "Ссылка недоступна · использован проверенный файл из папки"
+            notify("log", LogProblem(f"{label} · {status}. Использован {local}", source))
+        elif failed:
+            notify("error", LogProblem(f"{label} · {status}", source))
+
     if not links_only and pending:
         download = DownloadProgress(notify, "Загрузка дневных отчётов", len(pending))
         network_errors = 0
@@ -441,8 +476,8 @@ def run(start, end, folder, links_only, stop=None, notify=None, opener=None, csv
             def validate(path):
                 parse_day(path, stop)
         for index, (row, day, report, page) in enumerate(pending, 1):
-            if stop.is_set() or network_errors >= 3:
-                rows[row][4] = "Не скачан"
+            if stop.is_set() or network_errors >= 3 or limited:
+                rows[row][4] = "Не скачан · ограничение АТС" if limited else "Не скачан"
                 network_stopped |= network_errors >= 3
                 continue
             label, url, name, _, _ = rows[row]
@@ -468,8 +503,11 @@ def run(start, end, folder, links_only, stop=None, notify=None, opener=None, csv
                 rows[row][4] = "Остановлено пользователем"
                 notify("log", f"{label} · {rows[row][4]}")
                 continue
-            except ServiceLimited:
-                raise
+            except ServiceLimited as error:
+                limited = str(error)
+                status = f"Не скачан · {limited}"
+                errors += 1
+                notify("error", LogProblem(f"{label} · {status}", url))
             except Exception as error:
                 status = f"Скачивание или запись XLS: {error}"
                 errors += 1
@@ -484,6 +522,6 @@ def run(start, end, folder, links_only, stop=None, notify=None, opener=None, csv
     return {
         "total": total, "completed": completed, "errors": errors, "saved": saved,
         "existing": existing, "replaced": replaced, "links": links, "stopped": stop.is_set(),
-        "network_stopped": network_stopped, "csv": path, "paths": paths,
-        "rows": rows,
+        "network_stopped": network_stopped and len(paths) < total, "csv": path, "paths": paths,
+        "rows": rows, "limited": limited,
     }
