@@ -27,11 +27,16 @@ def verify(path, compact):
     if not expected or not expected <= bitmap_data:
         raise ValueError("The Windows executable does not contain the ATS icon images.")
 
-    entries = {name.replace("\\", "/").lower() for name in CArchiveReader(str(path)).toc}
+    archive = CArchiveReader(str(path))
+    entries = {name.replace("\\", "/").lower() for name in archive.toc}
     if not {"ats.ico", "ats.png", "playwright/driver/package/cli.js"} <= entries:
         raise ValueError("Application icons or Playwright driver files are missing.")
     if ("playwright/driver/node.exe" in entries) == compact:
         raise ValueError("Unexpected Node.js driver in the Windows archive.")
+    public_key_name = "ats_license_public.bin"
+    public_key = Path(__file__).with_name(public_key_name).read_bytes()
+    if len(public_key) != 32 or public_key_name not in entries or archive.extract(public_key_name) != public_key:
+        raise ValueError("The Windows executable does not contain the configured licence verification key.")
     print(f"Verified icon and build contents: {path} ({path.stat().st_size / 1_000_000:.1f} MB)")
 
 

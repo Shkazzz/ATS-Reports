@@ -2,4 +2,5 @@ xlrd==2.0.1
 openpyxl==3.1.5
 XlsxWriter==3.2.9
 playwright==1.55.0
+cryptography==50.0.0
 pywin32==311; sys_platform == "win32"

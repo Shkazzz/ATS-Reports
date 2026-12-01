@@ -11,6 +11,11 @@ if /i "%~1"=="--compact" (
     shift
 )
 
+if not exist "ats_license_public.bin" (
+    echo Missing ats_license_public.bin. Provision the licence keys as described in README.md.
+    goto failed
+)
+
 if not "%~1"=="" goto explicit_python
 for %%V in (3.13 3.12 3.11 3.10) do (
     call :probe py -%%V

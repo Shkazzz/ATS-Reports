@@ -10,3 +10,6 @@ dist/
 *.csv
 .env
 .env.*
+ats_license_public.bin
+*.pem
+*.atslic

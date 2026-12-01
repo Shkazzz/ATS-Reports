@@ -12,11 +12,12 @@ from time import perf_counter
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
 import ats_core
+import ats_license
 import ats_month
 import ats_theme
 import ats_workflow as workflow
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 
 
 class App:
@@ -1270,6 +1271,76 @@ class App:
         close.focus_set()
 
 
+def start_with_license(root):
+    root.withdraw()
+    try:
+        public_key = ats_license.load_public_key()
+        computer = ats_license.windows_code()
+        destination = ats_license.installed_license_path()
+    except ats_license.LicenseError as error:
+        messagebox.showerror("Активация «Отчётов АТС»", str(error), parent=root)
+        root.destroy()
+        return False
+
+    def open_app():
+        App(root)
+        root.deiconify()
+
+    try:
+        ats_license.verify_license(ats_license.read_license(destination), computer, public_key)
+    except FileNotFoundError:
+        initial_status = "Лицензия для этого компьютера ещё не установлена."
+    except ats_license.LicenseError as error:
+        initial_status = str(error)
+    except OSError:
+        initial_status = "Не удалось прочитать установленную лицензию."
+    else:
+        open_app()
+        return True
+
+    root.title("Активация «Отчётов АТС»")
+    root.resizable(False, False)
+    panel = ttk.Frame(root, padding=20)
+    panel.pack(fill="both", expand=True)
+    ttk.Label(panel, text="Активация «Отчётов АТС»", font="TkHeadingFont").pack(anchor="w")
+    ttk.Label(panel, text="Передайте код компьютера администратору ООО «ПРОФИТ». "
+              "Затем выберите полученный файл лицензии.", wraplength=560, justify="left").pack(
+        anchor="w", pady=(8, 12),
+    )
+    display = ats_license.display_code(computer)
+    code = tk.StringVar(root, value=display)
+    ttk.Entry(panel, textvariable=code, state="readonly", font="TkFixedFont", width=len(display) + 2).pack(fill="x")
+    status = tk.StringVar(root, value=initial_status)
+    ttk.Label(panel, textvariable=status, wraplength=560, justify="left").pack(anchor="w", pady=(10, 0))
+
+    def copy_code():
+        root.clipboard_clear()
+        root.clipboard_append(display)
+        status.set("Код скопирован.")
+
+    def select_license():
+        filename = filedialog.askopenfilename(parent=root, title="Выберите лицензию",
+                                              filetypes=[("Лицензия АТС", "*.atslic")])
+        if not filename:
+            return
+        try:
+            ats_license.install_license(Path(filename), destination, computer, public_key)
+        except (OSError, ats_license.LicenseError) as error:
+            status.set(f"Лицензия не установлена. {error}")
+            return
+        panel.destroy()
+        root.resizable(True, True)
+        open_app()
+
+    actions = ttk.Frame(panel)
+    actions.pack(fill="x", pady=(16, 0))
+    ttk.Button(actions, text="Скопировать код", command=copy_code).pack(side="left", padx=(0, 8))
+    ttk.Button(actions, text="Выбрать лицензию…", command=select_license).pack(side="left")
+    ttk.Button(actions, text="Закрыть", command=root.destroy).pack(side="right")
+    root.deiconify()
+    return True
+
+
 def main():
     if os.name == "nt":
         import ctypes
@@ -1279,8 +1350,8 @@ def main():
         app_id.restype = ctypes.c_long
         app_id("Profit.ATS.Reports")
     root = tk.Tk()
-    App(root)
-    root.mainloop()
+    if start_with_license(root):
+        root.mainloop()
 
 
 if __name__ == "__main__":
