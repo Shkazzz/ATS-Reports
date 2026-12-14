@@ -18,26 +18,45 @@ import ats_peak
 import ats_theme
 import ats_workflow as workflow
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 
 class PeakCredentialsDialog(simpledialog.Dialog):
     def body(self, master):
+        style = ttk.Style(self)
+
+        def apply_background(_event=None):
+            background = style.lookup("Panel.TFrame", "background")
+            self.configure(background=background)
+            master.configure(background=background)
+
+        apply_background()
+        master.bind("<<ThemeChanged>>", apply_background)
+        self.resizable(False, False)
+        content = ttk.Frame(master, style="Panel.TFrame", padding=(14, 12, 14, 0))
+        content.pack(fill="both", expand=True)
         self.fields = []
         for row, title in enumerate(("Код участника", "Пользователь", "Пароль")):
-            ttk.Label(master, text=title).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=4)
-            field = ttk.Entry(master, show="•", width=30, exportselection=False)
+            ttk.Label(content, text=title, style="Panel.TLabel").grid(
+                row=row, column=0, sticky="w", padx=(0, 12), pady=4,
+            )
+            field = ttk.Entry(content, show="•", width=30, exportselection=False)
             field.grid(row=row, column=1, sticky="ew", pady=4)
             for event in ("<<Copy>>", "<<Cut>>"):
                 field.bind(event, lambda _: "break")
             self.fields.append(field)
+        self.error = tk.StringVar(master=self)
+        ttk.Label(content, textvariable=self.error, style="PanelError.TLabel", wraplength=320).grid(
+            row=len(self.fields), columnspan=2, sticky="w", pady=(5, 0),
+        )
         return self.fields[0]
 
     def buttonbox(self):
-        buttons = ttk.Frame(self)
-        buttons.pack(pady=(4, 10))
-        ttk.Button(buttons, text="Сохранить", command=self.ok).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Отмена", command=self.cancel).pack(side="left", padx=4)
+        buttons = ttk.Frame(self, style="Panel.TFrame")
+        buttons.pack(fill="x", padx=19, pady=(4, 16))
+        ttk.Button(buttons, text="Сохранить настройки", command=self.ok,
+                   style="Primary.TButton", default="active").pack(side="right")
+        ttk.Button(buttons, text="Отмена", command=self.cancel).pack(side="right", padx=(0, 8))
         self.bind("<Return>", self.ok)
         self.bind("<Escape>", self.cancel)
 
@@ -45,13 +64,13 @@ class PeakCredentialsDialog(simpledialog.Dialog):
         code, user, password = (field.get() for field in self.fields)
         values = (code.strip(), user.strip(), password)
         if not all(values):
-            messagebox.showwarning("Доступ к часам АТС", "Заполните все три поля.", parent=self)
+            self.error.set("Заполните все три поля.")
             return False
         try:
             ats_peak.store_credentials(values)
         except (OSError, ValueError, ImportError) as error:
             message = str(error) if isinstance(error, ValueError) else "Не удалось сохранить реквизиты в Windows."
-            messagebox.showerror("Доступ к часам АТС", message, parent=self)
+            self.error.set(message)
             return False
         self.result = True
         return True
@@ -232,6 +251,8 @@ class App:
         style.configure("Shadow.TFrame", background=palette.shadow)
         style.configure("Panel.TLabel", background=palette.panel)
         style.configure("PanelMuted.TLabel", background=palette.panel, foreground=palette.muted)
+        style.configure("PanelError.TLabel", background=palette.panel,
+                        foreground="#ff929d" if key == "dark" else "#ad2033")
         style.configure("Muted.TLabel", foreground=palette.muted)
         style.configure("Section.TLabel", background=palette.panel, foreground=palette.title,
                         font=(family, 14, "bold"))
