@@ -7,7 +7,7 @@ import pefile
 from PyInstaller.archive.readers import CArchiveReader
 
 
-def verify(path, compact):
+def verify(path):
     source = Path(__file__).with_name("ats.ico").read_bytes()
     count = unpack_from("<H", source, 4)[0]
     expected = set()
@@ -29,10 +29,12 @@ def verify(path, compact):
 
     archive = CArchiveReader(str(path))
     entries = {name.replace("\\", "/").lower() for name in archive.toc}
-    if not {"ats.ico", "ats.png", "playwright/driver/package/cli.js"} <= entries:
-        raise ValueError("Application icons or Playwright driver files are missing.")
-    if ("playwright/driver/node.exe" in entries) == compact:
-        raise ValueError("Unexpected Node.js driver in the Windows archive.")
+    if not {"ats.ico", "ats.png"} <= entries:
+        raise ValueError("Application icons are missing.")
+    if any(entry.startswith("playwright/") or entry.rsplit("/", 1)[-1] == "node.exe" for entry in entries):
+        raise ValueError("Unexpected Playwright or Node.js runtime in the Windows archive.")
+    if not any(entry.rsplit("/", 1)[-1] == "win32crypt.pyd" for entry in entries):
+        raise ValueError("Windows DPAPI support is missing from the archive.")
     public_key_name = "ats_license_public.bin"
     public_key = Path(__file__).with_name(public_key_name).read_bytes()
     if len(public_key) != 32 or public_key_name not in entries or archive.extract(public_key_name) != public_key:
@@ -41,4 +43,4 @@ def verify(path, compact):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]), sys.argv[2] == "1")
+    verify(Path(sys.argv[1]))

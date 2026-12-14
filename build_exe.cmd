@@ -50,7 +50,7 @@ if errorlevel 1 goto pip_failed
 echo [3/3] Building %ATS_BUILD_NAME%.exe...
 "%ATS_BUILD_PY%" -m PyInstaller --noconfirm --clean ats_reports.spec
 if errorlevel 1 goto pack_failed
-"%ATS_BUILD_PY%" verify_exe.py "dist\%ATS_BUILD_NAME%.exe" %ATS_BUILD_COMPACT%
+"%ATS_BUILD_PY%" verify_exe.py "dist\%ATS_BUILD_NAME%.exe"
 if errorlevel 1 goto pack_failed
 echo Build complete: dist\%ATS_BUILD_NAME%.exe
 popd

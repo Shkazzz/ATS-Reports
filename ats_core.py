@@ -191,7 +191,7 @@ def ensure_running(stop):
         raise Stopped()
 
 
-def open_ats(opener, url, stop, referrer=None):
+def open_ats(opener, url, stop, referrer=None, *, form_data=None):
     headers = {
         "User-Agent": "ATS-Prices-Downloader/2.0",
         "Accept": "*/*",
@@ -199,10 +199,11 @@ def open_ats(opener, url, stop, referrer=None):
     }
     if referrer:
         headers["Referer"] = referrer
-    for attempt in range(2):
+    attempts = 1 if form_data is not None else 2
+    for attempt in range(attempts):
         wait_for_request(stop)
         try:
-            return opener.open(Request(url, headers=headers), timeout=20)
+            return opener.open(Request(url, data=form_data, headers=headers), timeout=20)
         except HTTPError as error:
             status = error.code
             retry_after = error.headers.get("Retry-After") if error.headers else None
@@ -213,7 +214,7 @@ def open_ats(opener, url, stop, referrer=None):
             problem = f"АТС вернула HTTP {status}."
         except (URLError, OSError) as error:
             problem = f"Соединение с АТС: {getattr(error, 'reason', error)}"
-        if not attempt and stop.wait(1.5):
+        if attempt + 1 < attempts and stop.wait(1.5):
             raise Stopped()
     raise NetworkError(problem)
 

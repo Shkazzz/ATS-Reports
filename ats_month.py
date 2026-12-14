@@ -6,15 +6,16 @@ from collections import deque
 from contextlib import closing
 from datetime import date, datetime
 from hashlib import sha256
-from html import unescape
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from urllib.request import build_opener
 
 import xlsxwriter
+
+import ats_peak
 from openpyxl.utils.cell import get_column_letter
 
-from ats_core import (AtsRedirects, DownloadProgress, LogProblem, MONTHS, NetworkError, ReportLinks, ServiceLimited,
+from ats_core import (AtsRedirects, DownloadProgress, LogProblem, MONTHS, NetworkError, ReportLinks, ServiceLimited, Stopped,
                       ats_url, ensure_running, open_ats, save_report)
 from ats_merge import WORKBOOK_ERRORS, books
 
@@ -37,8 +38,15 @@ NON_PRICE_HOUR = ("Час для расчёта величины мощност�
                   "на розничных рынках в неценовых зонах")
 MONTH_FILE = {
     PRICES: re.compile(r"(?:^|_)(0[1-9]|1[0-2])(\d{4})_(?:gpsrf|gtp)(?:_[^.]+)?\.xlsx?$", re.I),
-    PEAK: re.compile(r"^(\d{4})(0[1-9]|1[0-2])_.*_calcfacthour\.xlsx?$", re.I),
+    PEAK: re.compile(r"^(\d{4})(0[1-9]|1[0-2])(?:01)?_.*_calcfacthour\.xlsx?$", re.I),
 }
+PEAK_CATALOG = ats_peak.SITE + "/nreport?rname=calcfacthour"
+
+
+def catalog_url(kind):
+    return PEAK_CATALOG if kind == PEAK else ROOT + kind
+
+
 OUTPUT_LABELS = ("срвз мощность", "срвзв энергия")
 
 
@@ -289,7 +297,7 @@ def month_matches(name, kind, chosen):
 def parse_catalog(html, base):
     parser = ReportLinks()
     parser.feed(html)
-    return [(urljoin(base, unescape(attrs["href"])), "".join(text).strip())
+    return [(urljoin(base, attrs["href"]), "".join(text).strip())
             for attrs, text in parser.anchors if attrs.get("href")]
 
 
@@ -313,6 +321,53 @@ def report_links(urls, kind, chosen):
     return files
 
 
+def peak_links(links, chosen):
+    files = {}
+    for url, name in links:
+        if not ats_url(url):
+            continue
+        parsed = urlsplit(url)
+        query = parse_qs(parsed.query)
+        if (parsed.path != "/nreport" or set(query) != {"fid", "region"}
+                or query["region"] not in (["eur"], ["sib"])
+                or len(query["fid"]) != 1 or not re.fullmatch(r"[a-fA-F0-9]{32}", query["fid"][0])
+                or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+                or len(name) > 225 or not month_matches(name, PEAK, chosen)):
+            continue
+        if name in files and files[name] != url:
+            stem, extension = name.rsplit(".", 1)
+            prefix = stem.removesuffix("_calcfacthour")
+            suffix = sha256(url.encode()).hexdigest()[:12]
+            name = f"{prefix}_{suffix}_calcfacthour.{extension}"
+        files[name] = url
+    return files
+
+
+def discover_peak(chosen, opener, stop):
+    def read_zone(page):
+        url, html = ats_peak.get_page(opener, page, stop)
+        path = urlsplit(url).path.rstrip("/")
+        if path.startswith("/nauth") or ats_peak.login_form(html):
+            raise ValueError("Каталог часов АТС требует авторизации. Проверьте реквизиты и права доступа.")
+        if path != "/nreport":
+            raise ValueError("АТС вернула другую страницу вместо каталога часов.")
+        return parse_catalog(html, url)
+
+    page = f"{PEAK_CATALOG}&rdate={chosen:%Y%m%d}"
+    first_zone = read_zone(page)
+    try:
+        second_zone = read_zone(page + "&access=personal&region=sib")
+    except (OSError, ValueError, NetworkError) as error:
+        files = peak_links(first_zone, chosen)
+        if not files:
+            raise
+        return CatalogLinks(files, f"Часы АТС · вторая ценовая зона недоступна: {error}")
+    files = peak_links([*first_zone, *second_zone], chosen)
+    if not files:
+        raise ValueError(f"За {chosen:%m.%Y} в кабинете АТС нет опубликованных файлов часов.")
+    return files
+
+
 def merge_links(files, additional):
     for name, url in additional.items():
         if name in files:
@@ -324,15 +379,17 @@ def merge_links(files, additional):
 
 
 def saved_catalogs(paths, kind, chosen):
-    files = {}
+    files, links = {}, []
     for path in paths:
         raw = path.read_bytes()
         try:
             html = raw.decode("utf-8-sig")
         except UnicodeDecodeError:
             html = raw.decode("cp1251", errors="replace")
-        links = parse_catalog(html, ROOT + kind)
-        merge_links(files, report_links((url for url, _ in links), kind, chosen))
+        links.extend(parse_catalog(html, catalog_url(kind)))
+    if kind == PEAK:
+        files.update(peak_links(links, chosen))
+    merge_links(files, report_links((url for url, _ in links), kind, chosen))
     if not files:
         raise ValueError("В сохранённых страницах нет ссылок этого вида за выбранный месяц.")
     return files
@@ -384,6 +441,12 @@ def find_month_links(chosen, kind, opener, stop, notify, catalogs=(), use_browse
         files = saved_catalogs(catalogs, kind, chosen)
         notify("detail", f"Сохранённых HTML-страниц: {len(catalogs)} · уникальных ссылок: {len(files)}.")
         return files
+    if kind == PEAK:
+        ats_peak.sign_in(opener, stop)
+        files = discover_peak(chosen, opener, stop)
+        if getattr(files, "warning", None):
+            notify("error", LogProblem(files.warning, PEAK_CATALOG))
+        return files
     static, direct_error = {}, None
     try:
         static = discover(kind, chosen, opener, stop)
@@ -417,16 +480,30 @@ def find_month_links(chosen, kind, opener, stop, notify, catalogs=(), use_browse
 
 
 def download_month(chosen, kinds, root, stop, notify, opener=None, catalogs=(), use_browser=True, *,
-                   on_existing=None, statuses=None):
+                   on_existing=None, statuses=None, on_missing_catalog=None):
     selected, errors = {}, []
     if statuses is None:
         statuses = []
-    opener = opener or build_opener(AtsRedirects())
     for kind in kinds:
-        page = ROOT + kind
+        transport = opener or (ats_peak.session() if kind == PEAK else build_opener(AtsRedirects()))
+        page = catalog_url(kind)
         prefix = [chosen.strftime("%Y-%m"), SOURCES[kind]]
+        saved_pages = ()
         try:
-            files = find_month_links(chosen, kind, opener, stop, notify, catalogs, use_browser)
+            try:
+                files = find_month_links(chosen, kind, transport, stop, notify, catalogs, use_browser)
+            except (OSError, ValueError, NetworkError) as error:
+                if catalogs or on_missing_catalog is None:
+                    raise
+                notify("detail", f"{SOURCES[kind]} · автоматический каталог: {error}")
+                saved_pages = on_missing_catalog(kind, chosen, str(error))
+                ensure_running(stop)
+                if not saved_pages:
+                    raise
+                files = find_month_links(chosen, kind, transport, stop, notify, saved_pages, use_browser=False)
+            if kind == PEAK and (catalogs or saved_pages) and any(
+                    urlsplit(url).path == "/nreport" for url in files.values()):
+                ats_peak.sign_in(transport, stop)
         except ServiceLimited as error:
             statuses.append([*prefix, "", "", page, str(error)])
             notify("error", LogProblem(str(error), page))
@@ -460,7 +537,7 @@ def download_month(chosen, kinds, root, stop, notify, opener=None, catalogs=(), 
                     validate = validate_excel
                 else:
                     validate = lambda path: read_report(path, kind, chosen, stop)
-                state = save_report(opener, target, (name, url, url, None), page, stop,
+                state = save_report(transport, target, (name, url, url, None), page, stop,
                                     lambda msg: notify("progress", f"{index} из {len(files)} · {name} · {msg}"),
                                     validate=validate, on_existing=on_existing, on_downloaded=progress.saved)
                 selected[kind].append(target / name)
@@ -559,7 +636,8 @@ def write_monthly(book, groups, chosen, stop, notify):
             notify("progress_units", (phase, row - 5, len(days)))
 
 
-def assemble(chosen, paths, daily, output, stop, notify, verify=None, target_name=None, *, verify_sources=None):
+def assemble(chosen, paths, daily, output, stop, notify, verify=None, target_name=None, *,
+             verify_sources=None, expect_daily=False, confirm_missing=None):
     from ats_merge import NoDailyData, combine, publish_workbook
     from tempfile import TemporaryDirectory
 
@@ -568,13 +646,21 @@ def assemble(chosen, paths, daily, output, stop, notify, verify=None, target_nam
     omitted = []
     first_issue = None
     for kind, files in paths.items():
-        if files:
+        if not files:
+            omitted.append(SOURCES[kind])
+        else:
             previous_issues = len(issues)
             records = read_group(files, kind, chosen, stop, notify, issues)
+            if confirm_missing is not None and records and not any(
+                    any(value is not None for value in values.values()) or any(
+                        measure is not None for measure in measures)
+                    for _, values, measures in records):
+                issues.append("Во всех отчётах направления отсутствуют значения.")
+                records = []
             if not records:
                 reason = issues[previous_issues] if len(issues) > previous_issues else "Нет читаемых отчётов."
                 first_issue = first_issue or reason
-                omitted.append(CATALOG_NAMES[kind])
+                omitted.append(SOURCES[kind])
                 notify("error", f"Источник «{CATALOG_NAMES[kind]}» пропущен · {reason}")
             else:
                 groups[kind] = records
@@ -597,20 +683,31 @@ def assemble(chosen, paths, daily, output, stop, notify, verify=None, target_nam
         elif verify:
             verify(path, days)
 
+    def confirm():
+        if omitted and confirm_missing is not None:
+            if not confirm_missing(tuple(omitted)):
+                notify("log", "Сборка отменена. Отсутствуют данные: " + ", ".join(omitted) + ".")
+                raise Stopped()
+            notify("log", "Продолжение сборки без направлений: " + ", ".join(omitted) + ".")
+        ensure_running(stop)
+
+    if not daily and expect_daily:
+        omitted.insert(0, "Узловые цены")
     if daily:
         extra = (lambda book: write_monthly(book, groups, chosen, stop, notify)) if groups else None
         try:
             result = combine(daily, output, None, stop, notify, extras=extra, target_name=name,
-                             verify=verify_output, skip_invalid=True)
+                             verify=verify_output, skip_invalid=True, before_write=confirm)
         except NoDailyData as error:
             first_issue = first_issue or str(error)
-            omitted.append("Узловые цены")
+            omitted.insert(0, "Узловые цены")
         else:
             result.update(sources=len(groups) + 1, missing_points=missing_points,
                           skipped_reports=len(issues) + result["skipped_days"], omitted_sources=omitted)
             return result
     if not groups:
         raise ValueError(f"Нет проверенных отчётов за месяц. {first_issue or ''}".strip())
+    confirm()
     with TemporaryDirectory(prefix="ats-month-", dir=output) as temporary_dir:
         target = Path(temporary_dir) / "result.xlsx"
         with xlsxwriter.Workbook(target, {"strings_to_formulas": False, "strings_to_urls": False}) as book:

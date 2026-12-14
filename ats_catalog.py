@@ -1,45 +1,22 @@
-"""Получение списка месячных отчётов через установленные Chrome или Edge."""
-import os
+"""Read the ATS month and participant catalogs through installed Chrome or Edge."""
+import json
 from collections import deque
-from pathlib import Path
 from time import monotonic
 from urllib.parse import urljoin
 
-from ats_core import ReportLinks, ServiceLimited, check_server_limit, ensure_running, wait_for_request
+from ats_browser import CatalogPage, TRANSPORT_ERRORS, browser_session
+from ats_core import ReportLinks, check_server_limit, ensure_running, wait_for_request
 
-BROWSERS = ("chrome", "msedge")
-
-
-def configure_browser_driver():
-    import playwright
-
-    node_name = "node.exe" if os.name == "nt" else "node"
-    driver = Path(playwright.__file__).resolve().parent / "driver" / node_name
-    if driver.is_file() or os.environ.get("PLAYWRIGHT_NODEJS_PATH"):
-        return
-    explicit = os.environ.get("ATS_NODE_EXE")
-    if explicit:
-        candidates = [Path(explicit)]
-    else:
-        candidates = [Path(folder.strip('"')) / node_name for folder in os.get_exec_path() if folder]
-        if os.name == "nt" and (program_files := os.environ.get("ProgramFiles")):
-            candidates.append(Path(program_files) / "nodejs" / node_name)
-    for candidate in candidates:
-        if candidate.is_absolute() and candidate.is_file():
-            os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(candidate)
-            return
-    raise ValueError("Для браузерного каталога в компактной сборке нужен Node.js. "
-                     f"Укажите полный путь к {node_name} в ATS_NODE_EXE или используйте полную сборку.")
+VISIBLE = "(element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility === 'visible'"
+SELECTS = f"""Array.from(document.querySelectorAll('select')).flatMap((element, index) =>
+    ({VISIBLE})(element) ? [{{index, options: Array.from(element.options).map((option, index) => ({{
+        index, label: option.label.trim(), selected: option.selected, disabled: option.disabled, value: option.value
+    }}))}}] : [])"""
 
 
 def find_select(page, matches):
-    for control in page.locator("select").all():
-        if not control.is_visible():
-            continue
-        options = control.locator("option").evaluate_all(
-            "(options) => options.map(o => ({label: o.label.trim(), selected: o.selected}))"
-        )
-        found = [option for option in options if matches(option["label"])]
+    for control in page.evaluate(SELECTS):
+        found = [option for option in control["options"] if not option["disabled"] and matches(option["label"])]
         if len(found) == 1:
             return control, found[0]
     return None
@@ -52,10 +29,20 @@ def choose_option(page, matches, label, stop):
         found = find_select(page, matches)
         if found:
             control, option = found
-            if not option["selected"]:
-                wait_for_request(stop)
-                control.select_option(label=option["label"], timeout=5000)
-            return
+            if option["selected"]:
+                return
+            wait_for_request(stop)
+            changed = page.evaluate(f"""(() => {{
+                const select = document.querySelectorAll('select')[{control["index"]}];
+                const option = select?.options[{option["index"]}];
+                if (!option || option.disabled || option.label.trim() !== {json.dumps(option["label"])}) return false;
+                select.selectedIndex = option.index;
+                select.dispatchEvent(new Event('input', {{bubbles: true, composed: true}}));
+                select.dispatchEvent(new Event('change', {{bubbles: true}}));
+                return true;
+            }})()""")
+            if changed:
+                return
         stop.wait(0.3)
     raise ValueError(f"На странице АТС не найден или не опубликован пункт «{label}».")
 
@@ -67,25 +54,25 @@ def select_catalog(page, month_label, normalize, extract, stop, *, all_groups=Fa
     group = lambda label: normalize(label) == normalize(participant)
     choose_option(page, group, participant, stop)
     if not all_groups:
-        return wait_for_links(page, month_label, month, group, extract, stop, "a[href]:visible")
+        return wait_for_links(page, month_label, month, group, extract, stop, visible_only=True)
 
-    control, _ = find_select(page, group)
-    options = control.locator("option").evaluate_all(
-        "(options) => options.filter(o => !o.disabled && o.value).map(o => o.label.trim())"
-    )
+    found = find_select(page, group)
+    if found is None:
+        raise ValueError("Каталог АТС не сохранил выбранное представление.")
+    control, _ = found
+    options = (option["label"] for option in control["options"] if not option["disabled"] and option["value"])
     groups = list(dict.fromkeys([participant, *(label for label in options if normalize(label).startswith("по "))]))
     files = {}
     for label in groups:
         criterion = lambda name: normalize(name) == normalize(label)
         choose_option(page, criterion, label, stop)
-        links = wait_for_links(page, month_label, month, criterion, extract, stop, "a[href]",
-                               allow_empty=True)
+        links = wait_for_links(page, month_label, month, criterion, extract, stop, allow_empty=True)
         merge(files, links)
         if page_links:
-            anchors = page.locator("a[href]").evaluate_all(
-                "(links) => links.map(a => [a.href, a.textContent.trim()])"
+            current, anchors = page.evaluate(
+                "[location.href, Array.from(document.querySelectorAll('a[href]'), a => [a.href, a.textContent.trim()])]"
             )
-            merge(files, read_linked_pages(page, page_links(anchors, page.url), page_links, extract, merge, stop))
+            merge(files, read_linked_pages(page, page_links(anchors, current), page_links, extract, merge, stop))
     if not files:
         raise ValueError(f"В представлениях каталога не найдены ссылки за «{month_label}».")
     return files
@@ -103,15 +90,16 @@ def read_linked_pages(page, urls, page_links, extract, merge, stop):
             raise ValueError("Не удалось полностью обработать представление АТС: более 250 страниц.")
         seen.add(url)
         wait_for_request(stop)
-        response = page.request.get(url, max_redirects=0, timeout=12000)
-        try:
-            if not response.ok:
-                check_server_limit(response.status, response.headers.get("retry-after"))
-                raise ValueError(f"Страница каталога АТС вернула HTTP {response.status}.")
-            parser = ReportLinks()
-            parser.feed(response.text())
-        finally:
-            response.dispose()
+        result = page.evaluate(f"""(async () => {{
+            const response = await fetch({json.dumps(url)}, {{redirect: 'error', signal: AbortSignal.timeout(12000)}});
+            return [response.status, response.headers.get('Retry-After'), response.ok ? await response.text() : ''];
+        }})()""", await_promise=True)
+        status, retry_after, html = result
+        if status >= 400:
+            check_server_limit(status, retry_after)
+            raise ValueError(f"Страница каталога АТС вернула HTTP {status}.")
+        parser = ReportLinks()
+        parser.feed(html)
         links = [(urljoin(url, attrs["href"]), "".join(text).strip())
                  for attrs, text in parser.anchors if attrs.get("href")]
         merge(files, extract(target for target, _ in links))
@@ -119,23 +107,24 @@ def read_linked_pages(page, urls, page_links, extract, merge, stop):
     return files
 
 
-def wait_for_links(page, month_label, month, group, extract, stop, selector, allow_empty=False):
+def wait_for_links(page, month_label, month, group, extract, stop, *, visible_only=False, allow_empty=False):
     deadline = monotonic() + 16
     previous = None
     stable_since = None
+    anchors = "Array.from(document.querySelectorAll('a[href]'))"
+    if visible_only:
+        anchors += f".filter({VISIBLE})"
+    expression = f"{anchors}.map(a => a.href)"
     while monotonic() < deadline:
         ensure_running(stop)
         chosen_month = find_select(page, month)
         chosen_group = find_select(page, group)
         if chosen_month and chosen_group and chosen_month[1]["selected"] and chosen_group[1]["selected"]:
-            links = page.locator(selector).evaluate_all("(links) => links.map(a => a.href)")
-            files = extract(links)
+            files = extract(page.evaluate(expression))
             now = monotonic()
             if files == previous and now - stable_since >= (3 if allow_empty else 1.2):
-                if not files and not allow_empty:
-                    stop.wait(0.4)
-                    continue
-                return files
+                if files or allow_empty:
+                    return files
             if files != previous:
                 previous = files
                 stable_since = now
@@ -147,52 +136,9 @@ def wait_for_links(page, month_label, month, group, extract, stop, selector, all
 
 def browser_catalog(url, month_label, normalize, valid_url, extract, stop, **options):
     try:
-        from playwright.sync_api import Error as PlaywrightError
-        from playwright.sync_api import sync_playwright
-    except ImportError as error:
-        raise ValueError("Для выбора месяца на сайте не установлен пакет Playwright.") from error
-
-    configure_browser_driver()
-    with sync_playwright() as playwright:
-        browser = None
-        for channel in BROWSERS:
-            ensure_running(stop)
-            try:
-                browser = playwright.chromium.launch(channel=channel, headless=True, timeout=12000)
-                break
-            except PlaywrightError:
-                continue
-        if browser is None:
-            raise ValueError("Не удалось запустить установленный Chrome или Edge для получения списка отчётов.")
-        try:
-            page = browser.new_page(accept_downloads=False)
-            limits = []
-
-            def observe_limit(response):
-                if valid_url(response.url) and response.request.resource_type in ("xhr", "fetch"):
-                    try:
-                        check_server_limit(response.status, response.headers.get("retry-after"))
-                    except ServiceLimited as error:
-                        limits.append(error)
-
-            page.on("response", observe_limit)
-            wait_for_request(stop)
-            response = page.goto(url, wait_until="domcontentloaded", timeout=25000)
-            if not valid_url(page.url):
-                raise ValueError("Браузер перенаправлен с АТС на другой сайт.")
-            if response and response.status >= 400:
-                check_server_limit(response.status, response.headers.get("retry-after"))
-                raise ValueError(f"Страница АТС в браузере вернула HTTP {response.status}.")
-            try:
-                files = select_catalog(page, month_label, normalize, extract, stop, **options)
-            except ValueError:
-                if limits:
-                    raise limits[0]
-                raise
-            if limits:
-                raise limits[0]
-            return files
-        except PlaywrightError as error:
-            raise ValueError(f"Браузер не смог получить список отчётов: {error}") from error
-        finally:
-            browser.close()
+        with browser_session(stop) as socket:
+            page = CatalogPage(socket, valid_url, stop)
+            page.navigate(url)
+            return select_catalog(page, month_label, normalize, extract, stop, **options)
+    except TRANSPORT_ERRORS as error:
+        raise ValueError(f"Браузер не смог получить список отчётов: {error}") from error

@@ -15,6 +15,7 @@ from openpyxl import load_workbook
 
 import ats_core
 import ats_month
+import ats_peak
 from ats_merge import WORKBOOK_ERRORS, combine, parse_day, source_date
 
 DAILY_SHEET = "Равновесные цены"
@@ -220,7 +221,7 @@ def finish(result, paths, expected, settings, stop, notify, mover=None, verified
 
 
 def build_month(first, files, daily, output, settings, stop, notify, partial=False, source_kind=None,
-                *, coverage_unverified=False):
+                *, coverage_unverified=False, confirm_missing=None):
     original = snapshot([*daily, *(path for values in files.values() for path in values)], notify)
     def verify(path, days, kinds):
         expected = ([DAILY_SHEET] if days is not None else []) + [
@@ -230,7 +231,8 @@ def build_month(first, files, daily, output, settings, stop, notify, partial=Fal
     name = f"ATS_{SOURCE_SLUGS[source_kind]}_{first:%Y-%m}" if source_kind else None
     result = ats_month.assemble(first, files, daily, output, stop, notify,
                                 verify_sources=verify,
-                                target_name=name)
+                                target_name=name, expect_daily=source_kind is None,
+                                confirm_missing=confirm_missing)
     result["partial"] = bool(partial or any(result.get(key) for key in
                              ("missing", "missing_points", "skipped_reports", "omitted_sources")))
     result["coverage_unverified"] = coverage_unverified
@@ -251,7 +253,8 @@ def build_daily(paths, manual_date, output, settings, stop, notify, partial=Fals
 
 
 def download(first, last, daily, monthly, assemble, links_only, catalogs, settings, source, output, stop, notify,
-             source_kind=None, *, on_existing=None, choose_duplicate=None):
+             source_kind=None, *, on_existing=None, choose_duplicate=None, on_missing_catalog=None,
+             confirm_missing=None):
     result = {}
     daily_paths = []
     if links_only and not daily:
@@ -291,17 +294,26 @@ def download(first, last, daily, monthly, assemble, links_only, catalogs, settin
             return result
 
     files, errors, statuses = {}, [], []
+    coverage_unverified = bool(catalogs)
+
+    def pick_catalog(kind, month, error):
+        nonlocal coverage_unverified
+        chosen = on_missing_catalog(kind, month, error)
+        coverage_unverified |= bool(chosen)
+        return chosen
+
     for index, kind in enumerate(monthly, 1):
         notify("source", f"{kind}|Получаю месячный отчёт")
         try:
             result_files, result_errors = ats_month.download_month(
                 first.replace(day=1), [kind], source, stop, notify, catalogs=catalogs,
                 on_existing=on_existing, statuses=statuses,
+                on_missing_catalog=pick_catalog if on_missing_catalog else None,
             )
         except ats_core.ServiceLimited as error:
             for remaining in monthly[index:]:
                 statuses.append([first.strftime("%Y-%m"), SOURCE_NAMES[remaining], "", "",
-                                 ats_month.ROOT + remaining, "Не обработан · ограничение АТС"])
+                                 ats_month.catalog_url(remaining), "Не обработан · ограничение АТС"])
             csv_path = write_month_status(output, f"ATS_Загрузка_{first:%Y-%m}", statuses)
             if result.get("csv"):
                 notify("log", f"CSV дневных отчётов: {result['csv']}")
@@ -310,9 +322,21 @@ def download(first, last, daily, monthly, assemble, links_only, catalogs, settin
             return {"csv": csv_path, "limited": str(error), "errors": 1, "partial": True,
                     "ready_count": ready + len(daily_paths), "folder": source / ats_core.month_folder(first)
                     if ready or daily_paths else csv_path.parent}
-        files.update(result_files)
+        paths = result_files.get(kind, [])
+        if assemble and source_kind is None and not paths and on_existing is not None:
+            saved = [path for path in saved_source_files(kind, first, last, source, stop)
+                     if not path.is_symlink()]
+            if saved:
+                choice = on_existing(saved[0])
+                if choice is None:
+                    raise ats_core.Stopped()
+                if choice == "skip":
+                    paths = saved
+                    coverage_unverified = True
+                    notify("log", f"{SOURCE_NAMES[kind]} · проверю сохранённые файлы: {len(saved)}.")
+        files[kind] = paths
         errors.extend(result_errors)
-        count_for_source = len(result_files.get(kind, ()))
+        count_for_source = len(paths)
         suffix = f" · ошибок: {len(result_errors)}" if result_errors else ""
         notify("source", f"{kind}|Файлов: {count_for_source}{suffix}")
     ats_core.ensure_running(stop)
@@ -325,11 +349,8 @@ def download(first, last, daily, monthly, assemble, links_only, catalogs, settin
             assembled = build_daily(daily_paths, None, output, settings, stop, notify, partial=partial)
         else:
             assembled = build_month(first.replace(day=1), files, daily_paths, output, settings, stop, notify,
-                                    partial=partial, source_kind=source_kind, coverage_unverified=bool(catalogs))
-        missing_sources = ([SOURCE_NAMES[DAILY]] if daily and not daily_paths else []) + [
-            SOURCE_NAMES[kind] for kind in monthly if not files.get(kind)
-        ]
-        assembled["omitted_sources"] = assembled.get("omitted_sources", []) + missing_sources
+                                    partial=partial, source_kind=source_kind, coverage_unverified=coverage_unverified,
+                                    confirm_missing=confirm_missing)
         assembled["errors"] = download_errors
         return assembled
     if daily_paths or count:
@@ -364,7 +385,7 @@ def collect_month_links(first, kinds, output, catalogs, stop, notify, opener=Non
         raise ValueError("Для сбора ссылок выберите один месячный источник.")
     kind = kinds[0]
     first = first.replace(day=1)
-    opener = opener or build_opener(ats_core.AtsRedirects())
+    opener = opener or (ats_peak.session() if kind == ats_month.PEAK else build_opener(ats_core.AtsRedirects()))
     notify("source", f"{kind}|Ищу ссылки АТС")
     files = {}
     failure = None
@@ -372,12 +393,12 @@ def collect_month_links(first, kinds, output, catalogs, stop, notify, opener=Non
         files = ats_month.find_month_links(first, kind, opener, stop, notify, catalogs)
     except (OSError, ValueError, ats_core.NetworkError, ats_core.ServiceLimited) as error:
         failure = str(error)
-        notify("error", ats_core.LogProblem(f"{SOURCE_NAMES[kind]}: {failure}", ats_month.ROOT + kind))
+        notify("error", ats_core.LogProblem(f"{SOURCE_NAMES[kind]}: {failure}", ats_month.catalog_url(kind)))
     ats_core.ensure_running(stop)
     rows = []
     if failure:
-        rows.append([first.strftime("%Y-%m"), SOURCE_NAMES[kind], "", "", ats_month.ROOT + kind, failure])
-    rows.extend([first.strftime("%Y-%m"), SOURCE_NAMES[kind], url, name, ats_month.ROOT + kind, "Ссылка найдена"]
+        rows.append([first.strftime("%Y-%m"), SOURCE_NAMES[kind], "", "", ats_month.catalog_url(kind), failure])
+    rows.extend([first.strftime("%Y-%m"), SOURCE_NAMES[kind], url, name, ats_month.catalog_url(kind), "Ссылка найдена"]
                 for name, url in sorted(files.items()))
     name = f"ATS_links_{SOURCE_SLUGS[kind]}_{first:%Y-%m}"
     target = write_month_status(output, name, rows)
@@ -416,7 +437,8 @@ def preview_links(kind, first, last, stop):
         if result["network_stopped"] and not result["links"]:
             return "АТС недоступна"
         return f"Ссылок: {result['links']} из {result['total']}"
-    files = ats_month.find_month_links(first, kind, build_opener(ats_core.AtsRedirects()), stop, lambda *_: None)
+    opener = ats_peak.session() if kind == ats_month.PEAK else build_opener(ats_core.AtsRedirects())
+    files = ats_month.find_month_links(first.replace(day=1), kind, opener, stop, lambda *_: None)
     ats_core.ensure_running(stop)
     suffix = " · неполный список" if getattr(files, "warning", None) else ""
     return f"Ссылок: {len(files)}{suffix}"
@@ -444,10 +466,11 @@ def reconcile(first, last, kinds, source, output, stop, notify):
                     rows.append([title, day.isoformat(), "", page, "", status])
         else:
             try:
-                catalog = ats_month.find_month_links(first.replace(day=1), kind, opener, stop, notify)
+                transport = ats_peak.session() if kind == ats_month.PEAK else opener
+                catalog = ats_month.find_month_links(first.replace(day=1), kind, transport, stop, notify)
             except (OSError, ValueError, ats_core.NetworkError) as error:
                 uncertain = True
-                rows.append([title, first.strftime("%Y-%m"), "", ats_month.ROOT + kind, "", str(error)])
+                rows.append([title, first.strftime("%Y-%m"), "", ats_month.catalog_url(kind), "", str(error)])
             else:
                 uncertain = bool(getattr(catalog, "warning", None))
                 entries = [(first, name, url) for name, url in catalog.items()]
@@ -596,7 +619,7 @@ def build_saved_source(kind, first, last, source, output, settings, stop, notify
 
 
 def build_saved_month(first, last, source, output, settings, stop, notify, *,
-                      selected_folder=False, choose_duplicate=None):
+                      selected_folder=False, choose_duplicate=None, confirm_missing=None):
     files = {}
     for kind, title in SOURCE_NAMES.items():
         notify("progress", f"Проверяю сохранённые файлы · {title}")
@@ -611,9 +634,6 @@ def build_saved_month(first, last, source, output, settings, stop, notify, *,
     if len(daily) < total:
         notify("log", f"Узловые цены: файлов за {len(daily)} из {total} ожидаемых дат.")
     partial = len(daily) < total or not all(files.values())
-    result = build_month(first.replace(day=1), files, daily, output, settings, stop, notify,
-                         partial=partial, coverage_unverified=any(files.values()))
-    result["omitted_sources"].extend(SOURCE_NAMES[kind] for kind, paths in files.items() if not paths)
-    if not daily:
-        result["omitted_sources"].append(SOURCE_NAMES[DAILY])
-    return result
+    return build_month(first.replace(day=1), files, daily, output, settings, stop, notify,
+                       partial=partial, coverage_unverified=any(files.values()),
+                       confirm_missing=confirm_missing)

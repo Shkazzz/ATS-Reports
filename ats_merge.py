@@ -181,7 +181,7 @@ class NoDailyData(ValueError):
 
 
 def combine(paths, output, manual_date, stop, notify, extras=None, target_name=None, verify=None,
-            *, skip_invalid=False):
+            *, skip_invalid=False, before_write=None):
     if not paths:
         raise ValueError("Выберите дневные файлы АТС.")
     by_date = {}
@@ -241,6 +241,9 @@ def combine(paths, output, manual_date, stop, notify, extras=None, target_name=N
         columns = sorted(fields, key=lambda node: (int(node), node))
         if len(columns) > 16_382:
             raise ValueError("Количество узлов превышает 16 382 столбца.")
+        if before_write is not None:
+            before_write()
+            ensure_running(stop)
         temporary = temporary_dir / "result.xlsx"
         with xlsxwriter.Workbook(temporary, {"constant_memory": True, "strings_to_formulas": False,
                                              "strings_to_urls": False, "tmpdir": str(temporary_dir)}) as book:

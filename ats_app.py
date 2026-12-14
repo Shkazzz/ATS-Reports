@@ -14,10 +14,47 @@ from tkinter import filedialog, font, messagebox, simpledialog, ttk
 import ats_core
 import ats_license
 import ats_month
+import ats_peak
 import ats_theme
 import ats_workflow as workflow
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.3.0"
+
+
+class PeakCredentialsDialog(simpledialog.Dialog):
+    def body(self, master):
+        self.fields = []
+        for row, title in enumerate(("Код участника", "Пользователь", "Пароль")):
+            ttk.Label(master, text=title).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=4)
+            field = ttk.Entry(master, show="•", width=30, exportselection=False)
+            field.grid(row=row, column=1, sticky="ew", pady=4)
+            for event in ("<<Copy>>", "<<Cut>>"):
+                field.bind(event, lambda _: "break")
+            self.fields.append(field)
+        return self.fields[0]
+
+    def buttonbox(self):
+        buttons = ttk.Frame(self)
+        buttons.pack(pady=(4, 10))
+        ttk.Button(buttons, text="Сохранить", command=self.ok).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Отмена", command=self.cancel).pack(side="left", padx=4)
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
+
+    def validate(self):
+        code, user, password = (field.get() for field in self.fields)
+        values = (code.strip(), user.strip(), password)
+        if not all(values):
+            messagebox.showwarning("Доступ к часам АТС", "Заполните все три поля.", parent=self)
+            return False
+        try:
+            ats_peak.store_credentials(values)
+        except (OSError, ValueError, ImportError) as error:
+            message = str(error) if isinstance(error, ValueError) else "Не удалось сохранить реквизиты в Windows."
+            messagebox.showerror("Доступ к часам АТС", message, parent=self)
+            return False
+        self.result = True
+        return True
 
 
 class App:
@@ -399,7 +436,7 @@ class App:
             side="left", padx=(0, 7))
         self.button(local, "Собрать из папки…", lambda: self.select_report_folder(self.source_choice.get())).pack(
             side="left", padx=(0, 7))
-        self.catalog_button = self.button(local, "Загрузить по сохранённой странице…", self.select_catalog)
+        self.catalog_button = self.button(local, "Скачать и собрать из HTML…", self.select_catalog)
         self.change_source()
 
     def build_settings(self, parent):
@@ -431,7 +468,25 @@ class App:
             control = ttk.Checkbutton(parent, text=text, variable=var, command=command, style="Panel.TCheckbutton")
             control.pack(anchor="w", pady=2)
             self.editable.append(control)
+        ttk.Separator(parent).pack(fill="x", pady=(8, 5))
+        access = self.panel(parent)
+        access.pack(fill="x")
+        ttk.Label(access, text="Доступ к часам АТС", style="Panel.TLabel").pack(side="left", padx=(0, 10))
+        self.peak_access_status = tk.StringVar()
+        ttk.Label(access, textvariable=self.peak_access_status, style="PanelMuted.TLabel").pack(side="left")
+        self.button(access, "Ввести реквизиты…", self.configure_peak_access).pack(side="right")
+        self.update_peak_access_status()
         self.button(parent, "Сохранить настройки", self.save_settings, primary=True).pack(anchor="w", pady=(10, 0))
+
+    def update_peak_access_status(self):
+        status = "Реквизиты сохранены" if ats_peak.credential_path().is_file() else "Реквизиты не заданы"
+        self.peak_access_status.set(status)
+
+    def configure_peak_access(self):
+        dialog = PeakCredentialsDialog(self.root, title="Доступ к часам АТС")
+        if dialog.result:
+            self.update_peak_access_status()
+            self.schedule_link_refresh()
 
     @staticmethod
     def open_site():
@@ -474,7 +529,8 @@ class App:
             "Общая загрузка",
             "Выберите отчётный месяц и год. Для полного цикла нажмите «Скачать и собрать XLSX». "
             "Программа скачает узловые цены первой ценовой зоны, составляющие цен и часы АТС "
-            "и соберёт их в одну книгу Excel.",
+            "и соберёт их в одну книгу Excel. Если по одному из направлений нет данных, "
+            "программа спросит, продолжать ли сборку.",
             (
                 ("Собрать сохранённое", "Собирает книгу из отчётов в папке исходников за выбранный месяц."),
                 ("Собрать из папки…", "Показывает структуру папок и предлагает выбрать каталог с исходниками."),
@@ -492,7 +548,7 @@ class App:
                 ("Собрать сохранённое / Собрать из папки…", "Использует файлы из настроенной или выбранной папки."),
                 ("Собрать ссылки CSV", "Выгружает ссылки выбранного источника без скачивания отчётов."),
                 ("Сверить с АТС", "Проверяет наличие и пригодность файлов выбранного источника."),
-                ("Загрузить по сохранённой странице…", "Берёт ссылки из сохранённой HTML-страницы месячного каталога АТС."),
+                ("Скачать и собрать из HTML…", "Использует ссылки из сохранённого каталога АТС и создаёт XLSX за один запуск."),
             ),
         )
         guide_page(
@@ -501,6 +557,7 @@ class App:
             "Там же можно включить паузы между запросами, уведомления и перенос использованных исходников "
             "в Корзину после полной проверенной сборки.",
             (
+                ("Доступ к часам АТС", "Введите код участника, пользователя и пароль. Windows зашифрует реквизиты."),
                 ("Пропустить / Перезаписать", "При повторном запуске «Пропустить» использует сохранённые файлы. "
                  "Выберите «Перезаписать», чтобы скачать их заново."),
                 ("Остановить", "Прерывает текущую операцию. Уже скачанные файлы можно использовать при следующем запуске."),
@@ -519,7 +576,7 @@ class App:
         for title, url in (
             ("Узловые цены · первая ценовая зона", ats_core.page_url()),
             (ats_month.CATALOG_NAMES[ats_month.PRICES], ats_month.ROOT + ats_month.PRICES),
-            ("Часы пиковой нагрузки", ats_month.ROOT + ats_month.PEAK),
+            ("Часы пиковой нагрузки", ats_month.catalog_url(ats_month.PEAK)),
         ):
             ttk.Button(sources, text=title, cursor="hand2", command=lambda target=url: self.open_log_target(target)).pack(
                 fill="x", pady=(0, 4)
@@ -690,8 +747,8 @@ class App:
             return
         except ats_core.ServiceLimited as error:
             text = str(error)
-        except (OSError, ValueError, ats_core.NetworkError):
-            text = "Ссылки недоступны"
+        except (OSError, ValueError, ats_core.NetworkError) as error:
+            text = str(error) if kind == ats_month.PEAK else "Ссылки недоступны"
         if not stop.is_set():
             self.events.put(("link_check", (stop, kind, text)))
 
@@ -740,7 +797,8 @@ class App:
             return
         self.run_job(first, last, lambda settings, source, output, stop, notify:
                      workflow.build_saved_month(first, last, source, output, settings, stop, notify,
-                                                choose_duplicate=self.duplicate_choice(stop)),
+                                                choose_duplicate=self.duplicate_choice(stop),
+                                                confirm_missing=self.missing_source_choice(stop, first)),
                      active=tuple(workflow.SOURCE_NAMES), verify_source=False)
 
     def launch_reconcile(self, kind=None):
@@ -781,10 +839,23 @@ class App:
         except ValueError as error:
             messagebox.showerror("Период", str(error), parent=self.root)
             return
-        names = filedialog.askopenfilenames(parent=self.root, title="Сохранённые страницы АТС",
-                                            filetypes=[("Страница HTML", "*.html *.htm")])
-        if names:
-            self.run_download(first, last, False, (kind,), catalogs=tuple(map(Path, names)))
+        catalogs = self.ask_catalog(kind, first)
+        if catalogs:
+            self.run_download(first, last, False, (kind,), assemble=True, catalogs=catalogs, source_kind=kind)
+
+    def ask_catalog(self, kind, month, error=None):
+        source = workflow.SOURCE_NAMES[kind]
+        if error and not messagebox.askyesno(
+            "Каталог АТС недоступен",
+            f"{source} · {month:%m.%Y}\n{error}\n\nВыбрать сохранённый HTML и продолжить сборку?",
+            parent=self.root,
+        ):
+            return ()
+        names = filedialog.askopenfilenames(
+            parent=self.root, title=f"Сохранённая страница АТС · {source} · {month:%m.%Y}",
+            filetypes=[("Страница HTML", "*.html *.htm")],
+        )
+        return tuple(map(Path, names))
 
     def run_download(self, first, last, daily, monthly, *, assemble=False, links_only=False, catalogs=(), source_kind=None):
         active = ((workflow.DAILY,) if daily else ()) + monthly
@@ -809,11 +880,18 @@ class App:
                             stop.set()
                         ats_core.ensure_running(stop)
                         break
+            def pick_catalog(kind, month, error):
+                if kind == ats_month.PEAK and source_kind is None:
+                    return ()
+                return self.request_job_choice(stop, self.ask_catalog, kind, month, error)
+
             return workflow.download(
                 first, last, daily, monthly, assemble, links_only, catalogs,
                 settings, source, output, stop, notify, source_kind=source_kind,
                 on_existing=None if links_only else on_existing,
                 choose_duplicate=self.duplicate_choice(stop),
+                on_missing_catalog=pick_catalog if assemble and not catalogs else None,
+                confirm_missing=self.missing_source_choice(stop, first) if assemble and source_kind is None else None,
             )
 
         self.run_job(first, last, action, active=active, verify_source=not links_only)
@@ -827,6 +905,18 @@ class App:
             except queue.Empty:
                 continue
         return None
+
+    def missing_source_choice(self, stop, month):
+        return lambda sources: self.request_job_choice(stop, self.ask_missing_sources, month, sources)
+
+    def ask_missing_sources(self, month, sources):
+        listing = "\n".join(f"• {source}" for source in sources)
+        return messagebox.askyesno(
+            "Неполная сборка",
+            f"За {month:%m.%Y} нет данных по направлениям:\n\n{listing}\n\n"
+            "Пропустить эти направления и продолжить сборку из доступных данных?",
+            default=messagebox.NO, parent=self.root,
+        )
 
     def duplicate_choice(self, stop):
         return lambda day, paths: self.request_job_choice(stop, self.ask_duplicate, day, paths)
@@ -883,7 +973,7 @@ class App:
         examples = {
             workflow.DAILY: f"{first:%Y%m%d}_eur_big_nodes_prices_pub.xls",
             ats_month.PRICES: f"…_{first:%m%Y}_gtp_1st_stage.xls",
-            ats_month.PEAK: f"{first:%Y%m}_УЧАСТНИК_01_calcfacthour.xlsx",
+            ats_month.PEAK: f"{first:%Y%m%d}_УЧАСТНИК_01_calcfacthour.xlsx",
         }
         structure = "\n".join(f"    {workflow.SOURCE_NAMES[key]} / {examples[key]}" for key in active)
         choices = f"Выберите папку «Исходники» или «{month}»."
@@ -913,7 +1003,8 @@ class App:
                 return workflow.build_saved_source(kind, first, last, selected, output, settings, stop, notify,
                                                    selected_folder=True, choose_duplicate=self.duplicate_choice(stop))
             return workflow.build_saved_month(first, last, selected, output, settings, stop, notify,
-                                              selected_folder=True, choose_duplicate=self.duplicate_choice(stop))
+                                              selected_folder=True, choose_duplicate=self.duplicate_choice(stop),
+                                              confirm_missing=self.missing_source_choice(stop, first))
 
         self.run_job(first, last, action, active=active, verify_source=False)
 
